@@ -61,4 +61,4 @@ runs:
         SCOPE: ${{ inputs.scope }}
         RECIPIENT: ${{ inputs.recipient }}
         ALLOW_DESTRUCTIVE: ${{ inputs.allow-destructive }}
-      run: python3 "$GITHUB_ACTION_PATH/run.py"
+      run: node "$GITHUB_ACTION_PATH/run.js"
