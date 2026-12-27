@@ -1,0 +1,38 @@
+name: Run Terragrunt
+description: Select and run OpenTofu units from the caller root
+inputs:
+  mode:
+    description: validate, preview, plan, apply or destructive
+    required: true
+  base:
+    description: Base revision for affected units
+  scope:
+    description: affected, all or an exact unit path
+    default: affected
+  recipient:
+    description: age public recipient for the plan archive
+  recovery-recipient:
+    description: Restricted age public recipient for apply failures and recovery state
+outputs:
+  summary:
+    description: Public plan counts
+    value: ${{ steps.run.outputs.summary }}
+  archive:
+    description: Whether encrypted plans were produced
+    value: ${{ steps.run.outputs.archive }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        BASE: ${{ inputs.base }}
+        SCOPE: ${{ inputs.scope }}
+        RECIPIENT: ${{ inputs.recipient }}
+        RECOVERY_RECIPIENT: ${{ inputs.recovery-recipient }}
+      run: |
+        for name in "${!TF_VAR_@}"; do
+          if [[ -z "${!name}" ]]; then unset "$name"; fi
+        done
+        node "$GITHUB_ACTION_PATH/run.js"
