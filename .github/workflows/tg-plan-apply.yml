@@ -12,7 +12,7 @@ on:
         type: string
         default: affected
       base:
-        description: Full base SHA for a manual affected run
+        description: Verified initial base SHA for manual affected runs without a checkpoint
         type: string
       pr:
         description: Same-repository PR number for preview mode
@@ -40,6 +40,7 @@ jobs:
         "destructive": "tg-destructive"
       }')[inputs.mode] || 'tg-plan' }}
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       id-token: write
@@ -62,7 +63,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           SCOPE: ${{ inputs.scope }}
-          BASE: ${{ inputs.base || github.event.before }}
+          BASE: ${{ inputs.base }}
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ inputs.head }}
         with:
@@ -77,6 +78,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Record deployment attempt
+        if: inputs.mode == 'apply' || inputs.mode == 'destructive'
+        run: echo "$GITHUB_SHA" > "$RUNNER_TEMP/revision"
+
+      - name: Save deployment marker
+        if: inputs.mode == 'apply' || inputs.mode == 'destructive'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ steps.check.outputs.marker }}
+          path: ${{ runner.temp }}/revision
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Run selected units
         id: queue
         uses: $/.github/actions/tg-run
@@ -88,8 +102,19 @@ jobs:
           scope: ${{ inputs.scope }}
           base: ${{ steps.check.outputs.base }}
           recipient: ${{ vars.TG_PLAN_RECIPIENT }}
+          recovery-recipient: ${{ vars.TG_RECOVERY_RECIPIENT }}
           role: ${{ secrets.TG_AWS_ROLE_ARN }}
           headscale-key: ${{ secrets.HEADSCALE_AUTH_KEY }}
+
+      - name: Save encrypted state recovery files
+        if: always() && (inputs.mode == 'apply' || inputs.mode == 'destructive') && steps.queue.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tg-recovery-${{ github.run_id }}
+          path: ${{ runner.temp }}/tg-recovery/**/*.age
+          if-no-files-found: ignore
+          retention-days: 14
+          compression-level: 0
 
       - name: Archive encrypted plans
         if: always() && (steps.queue.outputs.archive || steps.queue.outcome == 'failure')
@@ -97,7 +122,7 @@ jobs:
         with:
           name: tg-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/tg-plans/**/*.age
-          if-no-files-found: error
+          if-no-files-found: ${{ steps.queue.outcome == 'failure' && 'ignore' || 'error' }}
           retention-days: 3
           compression-level: 0
 

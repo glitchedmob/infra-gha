@@ -54,14 +54,20 @@ function generatePlan({ binary, text }) {
   }
 }
 
+function encryptFiles(directory, recipient, files) {
+  fs.mkdirSync(directory, { recursive: true });
+  let failed = false;
+  for (const file of files) {
+    const encrypted = path.join(directory, path.basename(file) + ".age");
+    const args = ["-r", recipient, "-o", encrypted, file];
+    if (spawnSync("age", args, { stdio: "ignore" }).status !== 0) failed = true;
+  }
+  if (failed) fail("Encryption failed");
+}
+
 function encryptPlan({ unit, binary, text }) {
   const directory = path.join(process.env.RUNNER_TEMP, "tg-plans", unit);
-  fs.mkdirSync(directory, { recursive: true });
-  for (const file of [binary, text]) {
-    const encrypted = path.join(directory, path.basename(file) + ".age");
-    const args = ["-r", process.env.RECIPIENT, "-o", encrypted, file];
-    if (spawnSync("age", args, { stdio: "ignore" }).status !== 0) fail("Encryption failed");
-  }
+  encryptFiles(directory, process.env.RECIPIENT, [binary, text]);
 }
 
 function summarizePlan({ binary }, counts) {
@@ -83,9 +89,27 @@ function enforceDeploymentPolicy({ unit }, counts) {
   }
 }
 
-function applyPlan({ binary }) {
-  const applied = spawnSync("tofu", ["apply", ...flags, binary], { stdio: "ignore" });
-  if (applied.status !== 0) fail("Apply failed");
+function applyPlan({ binary, unit }) {
+  // OpenTofu writes recovery state in its working directory, or dumps it to stderr if that write fails.
+  const state = path.resolve("errored.tfstate");
+  if (fs.existsSync(state)) fail("Existing recovery state");
+  const log = path.join(path.dirname(binary), "apply.log");
+  const fd = fs.openSync(log, "wx", 0o600);
+  let applied;
+  try {
+    applied = spawnSync("tofu", ["apply", ...flags, binary], { stdio: ["ignore", fd, fd] });
+  } finally {
+    fs.closeSync(fd);
+  }
+  const hasState = fs.lstatSync(state, { throwIfNoEntry: false })?.isFile();
+  if (applied.status === 0 && !hasState) return;
+
+  const directory = path.join(process.env.RUNNER_TEMP, "tg-recovery", unit);
+  encryptFiles(directory, process.env.RECOVERY_RECIPIENT, hasState ? [state, log] : [log]);
+  if (hasState || /Failed to save state|Failed to persist state to backend/.test(fs.readFileSync(log, "utf8"))) {
+    fail("State recovery required");
+  }
+  fail("Apply failed");
 }
 
 function main() {

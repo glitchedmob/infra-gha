@@ -1,3 +1,5 @@
+const { deploymentBase, reconciliation, targeted } = require("./deployment-base");
+
 const sha = /^[a-f0-9]{40}$/;
 
 async function requireReviewers(github, repo, environment) {
@@ -42,11 +44,17 @@ async function verifyMain(github, context, mode) {
     }
     await requireReviewers(github, context.repo, "tg-destructive");
   }
-  if (mode !== "plan") {
-    const { data: main } = await github.rest.repos.getCommit({ ...context.repo, ref: "main" });
-    if (main.sha !== context.sha) throw new Error("Main advanced. Rerun from the last deployed base SHA.");
+  if (mode === "plan") return { revision: context.sha, base: BASE || context.payload.before };
+
+  if (process.env.GITHUB_RUN_ATTEMPT !== "1") {
+    throw new Error("Start a new deployment instead of retrying an earlier apply.");
   }
-  return { revision: context.sha, base: BASE };
+  const { data: main } = await github.rest.repos.getCommit({ ...context.repo, ref: "main" });
+  if (main.sha !== context.sha) throw new Error("Main advanced. The next deployment will include outstanding changes.");
+
+  const base = SCOPE === "affected" ? await deploymentBase(github, context) : "";
+  const marker = ["affected", "all"].includes(SCOPE) ? reconciliation : targeted;
+  return { revision: context.sha, base, marker };
 }
 
 module.exports = async ({ github, context, core }) => {
@@ -57,10 +65,11 @@ module.exports = async ({ github, context, core }) => {
   }
   if (!["push", "workflow_dispatch"].includes(context.eventName)) throw new Error("Unsupported event");
 
-  const { revision, base } = mode === "preview"
+  const { revision, base, marker } = mode === "preview"
     ? await verifyPreview(github, context)
     : await verifyMain(github, context, mode);
   if (base && !sha.test(base)) throw new Error("Expected a full base SHA");
+  if (marker) core.setOutput("marker", marker);
   core.setOutput("revision", revision);
   core.setOutput("base", base || "");
 };

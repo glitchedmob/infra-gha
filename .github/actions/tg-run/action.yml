@@ -15,6 +15,8 @@ inputs:
     description: Optional Headscale authentication key
   recipient:
     description: age public recipient for the plan archive
+  recovery-recipient:
+    description: Restricted age public recipient for apply failures and recovery state
 outputs:
   summary:
     description: Public plan counts
@@ -57,4 +59,5 @@ runs:
         BASE: ${{ inputs.base }}
         SCOPE: ${{ inputs.scope }}
         RECIPIENT: ${{ inputs.recipient }}
+        RECOVERY_RECIPIENT: ${{ inputs.recovery-recipient }}
       run: node "$GITHUB_ACTION_PATH/run.js"
