@@ -49,7 +49,7 @@ jobs:
 
       - name: Validate workflow scripts
         run: |
-          python3 -m py_compile .github/actions/tg-run/run.py
+          python3 -m py_compile .github/actions/tg-run/*.py
           bash -n .github/scripts/*.sh
           shellcheck .github/scripts/*.sh
           for script in .github/scripts/*.js .github/actions/*/*.js; do

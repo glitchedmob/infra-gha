@@ -2,28 +2,23 @@ import json
 import os
 import re
 import subprocess
-import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 command = os.environ["COMMAND"]
-identity = os.environ.pop("IDENTITY", "")
-archive = Path(os.environ["RUNNER_TEMP"]) / "plans.tar.age"
 unit_path = re.compile(r"[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)*")
 
 
-def run(*args, **kwargs):
-    if command != "validate":
-        kwargs.setdefault("stdout", log)
-        kwargs["stderr"] = log
+def run(*args, capture=False):
+    log = None if command == "validate" else subprocess.DEVNULL
     try:
-        return subprocess.run(args, check=True, text=True, **kwargs)
+        return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE if capture else log, stderr=log)
     except subprocess.CalledProcessError:
         raise SystemExit(f"{args[0]} failed during {command}") from None
 
 
 def read(*args):
-    return run(*args, stdout=subprocess.PIPE).stdout.strip()
+    return run(*args, capture=True).stdout.strip()
 
 
 def output(key, value):
@@ -42,7 +37,7 @@ def select():
         files = read("git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
         files = [f for f in files if f and not re.search(r"(^|/)(ansible|k8s|kubernetes)/|^\.github/|\.md$|\.git(keep|ignore)$", f)]
         if not files:
-            return {}
+            return []
         if any(Path(f).name == "terragrunt.hcl" and not Path(f).is_file() for f in files):
             raise SystemExit("Unit removed or moved. Reconcile state ownership manually.")
         if not {".tofu-version", ".terragrunt-version", "root.hcl", ".envrc"}.intersection(files):
@@ -64,10 +59,30 @@ def select():
             raise SystemExit("Expected affected, all or a unit path")
         filters = ["--filter", "./" + scope]
 
-    units = json.loads(read("terragrunt", "find", "--as", "plan", "--dependencies", "--json", *filters))
+    units = json.loads(read("terragrunt", "find", "--as", "plan", "--json", *filters))
     if not units:
         raise SystemExit("No matching units. Check the base SHA and Terragrunt filters.")
-    return {u["path"]: u.get("dependencies", []) for u in units}
+    return sorted({u["path"] for u in units})
+
+
+def summarize(units, work):
+    rows = ["| Unit | Create | Update | Replace | Destroy | Status |", "|---|---:|---:|---:|---:|---|"]
+    complete = True
+    for unit in units:
+        path = work / unit / "result.json"
+        if not path.is_file():
+            rows.append(f"| `{unit}` | | | | | Failed or skipped |")
+            complete = False
+            continue
+        result = json.loads(path.read_text())
+        counts = [result["counts"][key] for key in ("create", "update", "replace", "destroy")]
+        if not all(type(n) is int and n >= 0 for n in counts) or not re.fullmatch("[A-Za-z ]{1,40}", result["status"]):
+            raise SystemExit("Invalid plan summary")
+        rows.append(f"| `{unit}` | " + " | ".join(map(str, counts)) + f" | {result['status']} |")
+    summary = "\n".join(rows)
+    output("summary", summary)
+    Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary)
+    return complete
 
 
 def queue(units, work):
@@ -77,104 +92,50 @@ def queue(units, work):
             raise SystemExit("Invalid or missing unit")
         filters.extend(["--filter", "./" + unit])
     if command == "apply":
+        if os.environ["ALLOW_DESTRUCTIVE"] == "true" and units != [os.environ["SCOPE"]]:
+            raise SystemExit("Destructive approval must target exactly one unit")
         allowed = json.loads(read("terragrunt", "find", "--as", "apply", "--json", *filters))
         if {item["path"] for item in allowed} != set(units):
-            raise SystemExit("Apply excluded for a planned unit")
+            raise SystemExit("Apply excluded for a selected unit")
+
     args = ["terragrunt", "run", "--all", "--parallelism", "4", *filters]
-    options = ["--report-file", work / "report.json", "--report-format", "json"]
-    flags = []
     if command == "validate":
         run(*args, "--", "init", "-backend=false", "-lockfile=readonly", "-input=false")
-        options.append("--no-auto-init")
-    else:
-        os.environ["TF_CLI_ARGS_init"] = "-lockfile=readonly -input=false"
-        options.extend(["--out-dir", work / "plans"])
-        flags.extend(["-input=false", "-lock-timeout=5m", "-no-color"])
-        if command == "plan":
-            options.extend(["--json-out-dir", work / "json"])
-    run(*args, *options, "--", command, *flags)
-    report = json.loads((work / "report.json").read_text())
-    if {r["Name"] for r in report if r["Result"] == "succeeded"} != set(units):
-        raise SystemExit("Terragrunt skipped a selected unit")
+        run(*args, "--no-auto-init", "--", "validate")
+        return
+
+    os.environ.update(
+        TF_CLI_ARGS_init="-lockfile=readonly -input=false",
+        CI_PLAN_DIR=str(work),
+        CI_UNITS=json.dumps(units),
+    )
+    wrapper = Path(__file__).with_name("tofu-ci.py").resolve()
+    try:
+        run(*args, "--tf-path", wrapper, "--out-dir", work, "--", command)
+    finally:
+        if (Path(os.environ["RUNNER_TEMP"]) / "tg-plans").is_dir():
+            output("archive", "true")
+        complete = summarize(units, work)
+    if not complete:
+        raise SystemExit("Missing results from the OpenTofu wrapper")
 
 
-def plan(units, work):
-    rows = ["| Unit | Create | Update | Replace | Destroy | Outputs |", "|---|---:|---:|---:|---:|---|"]
-    changed = []
-    destructive = False
-    producers = []
-    for unit in sorted(units):
-        data = json.loads((work / "json" / unit / "tfplan.json").read_text())
-        resources = data.get("resource_changes", [])
-        actions = [r["change"]["actions"] for r in resources]
-        if any("forget" in a for a in actions):
-            raise SystemExit("Reconcile state removals manually")
-        replacements = sum("create" in a and "delete" in a for a in actions)
-        deletes = actions.count(["delete"])
-        destructive |= bool(deletes or replacements)
-        outputs = any(o["actions"] != ["no-op"] for o in data.get("output_changes", {}).values())
-        if outputs and any(unit in deps for deps in units.values()):
-            producers.append(unit)
-        if outputs or any(a not in (["read"], ["no-op"]) for a in actions) or any(
-            "previous_address" in r or r["change"].get("importing") for r in resources
-        ):
-            changed.append(unit)
-        counts = [actions.count(["create"]), actions.count(["update"]), replacements, deletes]
-        rows.append(f"| `{unit}` | " + " | ".join(map(str, counts)) + (" | Changed |" if outputs else " | |"))
+if command == "validate":
+    run("terragrunt", "hcl", "fmt", "--check")
+    run("tofu", "fmt", "-recursive", "-check")
+elif command in ("plan", "apply"):
+    if not re.fullmatch("age1[a-z0-9]+", os.environ["RECIPIENT"]):
+        raise SystemExit("Missing age recipient")
+    if Path("scripts/credentials").is_file():
+        os.environ["TG_AUTH_PROVIDER_CMD"] = str(Path("scripts/credentials").resolve())
+        os.environ["TG_NO_DISCOVERY_AUTH_PROVIDER_CMD"] = "true"
+else:
+    raise SystemExit("Unknown Terragrunt command")
 
-    if producers:
-        rows.append("\nApply separately, then replan consumers: " + ", ".join(producers))
-    summary = "\n".join(rows)
-    output("summary", summary)
-    Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary)
-    with tarfile.open(work / "plans.tar", "w") as bundle:
-        bundle.add(work / "plans", "plans")
-        bundle.add(work / "run.log", "plan.txt")
-        (work / "units.json").write_text(json.dumps(changed))
-        bundle.add(work / "units.json", "units.json")
-    run("age", "-r", os.environ["RECIPIENT"], "-o", archive, work / "plans.tar")
-    output("archive", archive)
-    if producers:
-        output("deployment", "replan")
-    elif changed:
-        output("deployment", "tg-destructive" if destructive else "tg-apply")
-
-
-def execute(work):
-    if command == "apply":
-        run("age", "-d", "-i", "-", "-o", work / "plans.tar", archive, input=identity + "\n")
-        with tarfile.open(work / "plans.tar") as bundle:
-            bundle.extractall(work, filter="data")
-        units = json.loads((work / "units.json").read_text())
-        if not units or not all((work / "plans" / u / "tfplan.tfplan").is_file() for u in units):
-            raise SystemExit("Missing saved plans")
-    else:
-        if command == "validate":
-            run("terragrunt", "hcl", "fmt", "--check")
-            run("tofu", "fmt", "-recursive", "-check")
-        run("terragrunt", "hcl", "validate")
-        units = select()
-        if not units:
-            output("summary", "No affected units.")
-            return
-    queue(units, work)
-    if command == "plan":
-        plan(units, work)
-
-
-with TemporaryDirectory() as directory:
-    work = Path(directory)
-    if command == "validate":
-        execute(work)
-    elif command in ("plan", "apply"):
-        if command == "plan" and not re.fullmatch("age1[a-z0-9]+", os.environ["RECIPIENT"]):
-            raise SystemExit("Missing age recipient")
-        if command == "apply" and not identity:
-            raise SystemExit("Missing age identity")
-        if Path("scripts/credentials").is_file():
-            os.environ["TG_AUTH_PROVIDER_CMD"] = str(Path("scripts/credentials").resolve())
-            os.environ["TG_NO_DISCOVERY_AUTH_PROVIDER_CMD"] = "true"
-        with (work / "run.log").open("w") as log:
-            execute(work)
-    else:
-        raise SystemExit("Unknown Terragrunt command")
+run("terragrunt", "hcl", "validate")
+units = select()
+if units:
+    with TemporaryDirectory() as directory:
+        queue(units, Path(directory))
+else:
+    output("summary", "No affected units.")

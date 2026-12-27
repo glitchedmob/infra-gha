@@ -15,18 +15,16 @@ inputs:
     description: Optional Headscale authentication key
   recipient:
     description: age public recipient for the plan archive
-  identity:
-    description: age identity for saved plans
+  allow-destructive:
+    description: Allow a reviewed destructive change to a single unit
+    default: "false"
 outputs:
   summary:
     description: Public plan counts
     value: ${{ steps.run.outputs.summary }}
   archive:
-    description: Encrypted plan bundle
+    description: Whether encrypted plans were produced
     value: ${{ steps.run.outputs.archive }}
-  deployment:
-    description: Required apply environment, replan or empty for no changes
-    value: ${{ steps.run.outputs.deployment }}
 runs:
   using: composite
   steps:
@@ -62,5 +60,5 @@ runs:
         BASE: ${{ inputs.base }}
         SCOPE: ${{ inputs.scope }}
         RECIPIENT: ${{ inputs.recipient }}
-        IDENTITY: ${{ inputs.identity }}
+        ALLOW_DESTRUCTIVE: ${{ inputs.allow-destructive }}
       run: python3 "$GITHUB_ACTION_PATH/run.py"
