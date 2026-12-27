@@ -45,7 +45,7 @@ jobs:
           # The latest actionlint release predates these GitHub features.
           flags: >-
             -ignore
-            (workflow_(repository|sha).*not.defined|specifying.action.*(detect-kustomizations|tg-run).*ref.is.missing|unexpected.key..queue..for..concurrency..section)
+            (workflow_(repository|sha).*not.defined|specifying.action.*(detect-kustomizations|setup-terragrunt|tg-run).*ref.is.missing|unexpected.key..queue..for..concurrency..section)
 
       - name: Validate workflow scripts
         run: |

@@ -36,10 +36,6 @@ function validateConfiguration() {
     if (!["plan", "apply"].includes(command)) throw new Error("Unknown execution mode");
     if (!/^age1[a-z0-9]+$/.test(process.env.RECIPIENT)) throw new Error("Missing age recipient");
     if (command === "apply") verifyRecoveryRecipient();
-    if (fs.existsSync("scripts/credentials")) {
-      process.env.TG_AUTH_PROVIDER_CMD = path.resolve("scripts/credentials");
-      process.env.TG_NO_DISCOVERY_AUTH_PROVIDER_CMD = "true";
-    }
   }
   run("terragrunt", ["hcl", "validate"]);
 }

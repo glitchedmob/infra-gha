@@ -17,6 +17,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: $/.github/actions/setup-terragrunt
       - uses: $/.github/actions/tg-run
         with:
           mode: validate

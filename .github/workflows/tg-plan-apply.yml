@@ -22,6 +22,30 @@ on:
         description: Full reviewed PR head SHA for preview mode
         type: string
 
+    secrets:
+      TG_AWS_ROLE_ARN: { required: true }
+      HEADSCALE_AUTH_KEY: { required: false }
+      TG_GITHUB_TOKEN: { required: false }
+      TF_VAR_GITHUB_APP_PEM: { required: false }
+      CLOUDFLARE_API_TOKEN: { required: false }
+      VAULT_TOKEN: { required: false }
+      TF_VAR_ZITADEL_JWT_PROFILE_JSON: { required: false }
+      TF_VAR_PROXMOX_API_TOKEN: { required: false }
+      B2_APPLICATION_KEY_ID: { required: false }
+      B2_APPLICATION_KEY: { required: false }
+      TF_VAR_CLOUDFLARE_OPENSGF_API_TOKEN: { required: false }
+      HEADSCALE_API_KEY: { required: false }
+      UPTIMEKUMA_USERNAME: { required: false }
+      UPTIMEKUMA_PASSWORD: { required: false }
+      VULTR_API_KEY: { required: false }
+      TF_VAR_PUBLIC_EDGE_B2_APPLICATION_KEY_ID: { required: false }
+      TF_VAR_PUBLIC_EDGE_B2_APPLICATION_KEY: { required: false }
+      TF_VAR_ROUTER_USERNAME: { required: false }
+      TF_VAR_ROUTER_PASSWORD: { required: false }
+      TF_VAR_SWITCH_USERNAME: { required: false }
+      TF_VAR_SWITCH_PASSWORD: { required: false }
+      TF_VAR_PROXMOX_ROOT_PASSWORD: { required: false }
+
 concurrency:
   group: tg-${{ inputs.mode == 'preview' && inputs.pr || 'main' }}
   queue: max
@@ -91,20 +115,85 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      - uses: $/.github/actions/setup-terragrunt
+        with:
+          plans: "true"
+
+      - name: Check deployment credentials
+        env:
+          ROLE: ${{ secrets.TG_AWS_ROLE_ARN }}
+          KEY: ${{ secrets.HEADSCALE_AUTH_KEY }}
+          LOGIN_SERVER: ${{ vars.HEADSCALE_LOGIN_SERVER }}
+        run: |
+          [[ -n "$ROLE" ]] || exit 1
+          if [[ -n "$KEY" || -n "$LOGIN_SERVER" ]]; then
+            [[ -n "$KEY" && "$LOGIN_SERVER" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || exit 1
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+        with:
+          role-to-assume: ${{ secrets.TG_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.TG_AWS_REGION || 'us-east-2' }}
+          mask-aws-account-id: true
+          unset-current-credentials: true
+
+      - uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        if: vars.HEADSCALE_LOGIN_SERVER != ''
+        with:
+          authkey: ${{ secrets.HEADSCALE_AUTH_KEY }}
+          args: --login-server=${{ vars.HEADSCALE_LOGIN_SERVER }}
+
+      - name: Authenticate to Google Cloud
+        if: vars.TG_GCP_WORKLOAD_IDENTITY_PROVIDER != '' || vars.TG_GCP_SERVICE_ACCOUNT != ''
+        id: google
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
+        with:
+          workload_identity_provider: ${{ vars.TG_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.TG_GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+
       - name: Run selected units
         id: queue
         uses: $/.github/actions/tg-run
         env:
-          REGION: ${{ vars.TG_AWS_REGION || 'us-east-2' }}
-          LOGIN_SERVER: ${{ vars.HEADSCALE_LOGIN_SERVER }}
+          GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
+          GITHUB_TOKEN: ${{ secrets.TG_GITHUB_TOKEN }}
+          TF_VAR_github_app_pem: ${{ secrets.TF_VAR_GITHUB_APP_PEM }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          TF_VAR_zitadel_jwt_profile_json: ${{ secrets.TF_VAR_ZITADEL_JWT_PROFILE_JSON }}
+          TF_VAR_proxmox_api_token: ${{ secrets.TF_VAR_PROXMOX_API_TOKEN }}
+          B2_APPLICATION_KEY_ID: ${{ secrets.B2_APPLICATION_KEY_ID }}
+          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          TF_VAR_cloudflare_opensgf_api_token: ${{ secrets.TF_VAR_CLOUDFLARE_OPENSGF_API_TOKEN }}
+          HEADSCALE_API_KEY: ${{ secrets.HEADSCALE_API_KEY }}
+          UPTIMEKUMA_USERNAME: ${{ secrets.UPTIMEKUMA_USERNAME }}
+          UPTIMEKUMA_PASSWORD: ${{ secrets.UPTIMEKUMA_PASSWORD }}
+          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+          TF_VAR_public_edge_b2_application_key_id: ${{ secrets.TF_VAR_PUBLIC_EDGE_B2_APPLICATION_KEY_ID }}
+          TF_VAR_public_edge_b2_application_key: ${{ secrets.TF_VAR_PUBLIC_EDGE_B2_APPLICATION_KEY }}
+          TF_VAR_router_username: ${{ secrets.TF_VAR_ROUTER_USERNAME }}
+          TF_VAR_router_password: ${{ secrets.TF_VAR_ROUTER_PASSWORD }}
+          TF_VAR_switch_username: ${{ secrets.TF_VAR_SWITCH_USERNAME }}
+          TF_VAR_switch_password: ${{ secrets.TF_VAR_SWITCH_PASSWORD }}
+          TF_VAR_proxmox_root_password: ${{ secrets.TF_VAR_PROXMOX_ROOT_PASSWORD }}
+          TF_VAR_proxmox_endpoint: ${{ vars.TF_VAR_PROXMOX_ENDPOINT }}
+          TF_VAR_proxmox_root_user: ${{ vars.TF_VAR_PROXMOX_ROOT_USER }}
+          TF_VAR_router_host: ${{ vars.TF_VAR_ROUTER_HOST }}
+          TF_VAR_switch_host: ${{ vars.TF_VAR_SWITCH_HOST }}
+          TF_VAR_gcp_organization_id: ${{ vars.TF_VAR_GCP_ORGANIZATION_ID }}
+          TF_VAR_gcp_billing_account_id: ${{ vars.TF_VAR_GCP_BILLING_ACCOUNT_ID }}
+          TF_VAR_tip_calculator_project_display_name: ${{ vars.TF_VAR_TIP_CALCULATOR_PROJECT_DISPLAY_NAME }}
+          TF_VAR_tip_calculator_android_display_name: ${{ vars.TF_VAR_TIP_CALCULATOR_ANDROID_DISPLAY_NAME }}
+          TF_VAR_tip_calculator_ios_display_name: ${{ vars.TF_VAR_TIP_CALCULATOR_IOS_DISPLAY_NAME }}
         with:
           mode: ${{ inputs.mode }}
           scope: ${{ inputs.scope }}
           base: ${{ steps.check.outputs.base }}
           recipient: ${{ vars.TG_PLAN_RECIPIENT }}
           recovery-recipient: ${{ vars.TG_RECOVERY_RECIPIENT }}
-          role: ${{ secrets.TG_AWS_ROLE_ARN }}
-          headscale-key: ${{ secrets.HEADSCALE_AUTH_KEY }}
 
       - name: Save encrypted state recovery files
         if: always() && (inputs.mode == 'apply' || inputs.mode == 'destructive') && steps.queue.outcome != 'success'
