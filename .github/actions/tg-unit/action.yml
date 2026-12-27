@@ -1,0 +1,73 @@
+name: Run one Terragrunt unit
+description: Plan or apply a saved plan with credentials scoped to this job's environment
+inputs:
+  unit:
+    required: true
+    description: Unit directory
+  command:
+    required: true
+    description: plan or apply
+  require-apply:
+    description: Refuse to plan a deployment if apply is excluded
+    default: "false"
+  role:
+    required: true
+    description: AWS OIDC role ARN
+  region:
+    required: true
+    description: AWS region
+  variables:
+    description: JSON object of TF_VAR_ strings
+    default: "{}"
+  recipient:
+    description: age public recipient for plan artifacts
+  identity:
+    description: age private identity for apply
+  login-server:
+    description: Optional Headscale login server
+  auth-key:
+    description: Optional Headscale auth key
+outputs:
+  changes:
+    description: Whether the plan has changes
+    value: ${{ steps.run.outputs.changes }}
+  destructive:
+    description: Whether the plan contains deletions or replacements
+    value: ${{ steps.run.outputs.destructive }}
+runs:
+  using: composite
+  steps:
+    - uses: $/.github/actions/setup-terragrunt
+      with:
+        plans: "true"
+    - shell: bash
+      env:
+        ROLE: ${{ inputs.role }}
+        SERVER: ${{ inputs.login-server }}
+        KEY: ${{ inputs.auth-key }}
+      run: |
+        [[ -n "$ROLE" ]] || { echo "::error::Missing unit role"; exit 1; }
+        if [[ -n "$SERVER" || -n "$KEY" ]]; then
+          [[ "$SERVER" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ && -n "$KEY" ]] || exit 1
+        fi
+    - if: inputs.login-server != ''
+      uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+      with:
+        authkey: ${{ inputs.auth-key }}
+        args: --login-server=${{ inputs.login-server }}
+    - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+      with:
+        role-to-assume: ${{ inputs.role }}
+        aws-region: ${{ inputs.region }}
+        mask-aws-account-id: true
+        unset-current-credentials: true
+    - id: run
+      shell: bash
+      env:
+        UNIT: ${{ inputs.unit }}
+        REQUIRE_APPLY: ${{ inputs.require-apply }}
+        COMMAND: ${{ inputs.command }}
+        VARIABLES: ${{ inputs.variables }}
+        RECIPIENT: ${{ inputs.recipient }}
+        IDENTITY: ${{ inputs.identity }}
+      run: node "$GITHUB_ACTION_PATH/index.js"

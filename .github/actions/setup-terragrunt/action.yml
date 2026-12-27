@@ -1,0 +1,45 @@
+name: Set up Terragrunt and OpenTofu
+description: Install the caller's Linux toolchain and optionally age for encrypted plans
+inputs:
+  plans:
+    description: Install age
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PLANS: ${{ inputs.plans }}
+      run: |
+        set -euo pipefail
+        bin=$(mktemp -d "$RUNNER_TEMP/tools.XXXXXXXX")
+        echo "$bin" >> "$GITHUB_PATH"
+        {
+          echo "TG_TF_PATH=tofu"
+          echo "TG_NON_INTERACTIVE=true"
+          echo "TG_NO_FILTERS_FILE=true"
+          echo "TF_IN_AUTOMATION=true"
+          echo "AWS_EC2_METADATA_DISABLED=true"
+        } >> "$GITHUB_ENV"
+
+        install_release() {
+          local repo=$1 version=$2 asset=$3 sums=$4
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          local url="https://github.com/$repo/releases/download/v$version"
+          curl -fsSL --retry 3 "$url/$asset" -o "$bin/$asset"
+          curl -fsSL --retry 3 "$url/$sums" -o "$bin/$sums"
+          awk -v name="$asset" -v bin="$bin" '$2 == name {print $1 "  " bin "/" name}' "$bin/$sums" | sha256sum -c -
+        }
+
+        tofu=$(<.tofu-version)
+        tg=$(<.terragrunt-version)
+        install_release opentofu/opentofu "$tofu" "tofu_${tofu}_linux_amd64.zip" "tofu_${tofu}_SHA256SUMS"
+        unzip -q "$bin/tofu_${tofu}_linux_amd64.zip" tofu -d "$bin"
+        install_release gruntwork-io/terragrunt "$tg" terragrunt_linux_amd64 SHA256SUMS
+        install -m 755 "$bin/terragrunt_linux_amd64" "$bin/terragrunt"
+
+        if [[ "$PLANS" == true ]]; then
+          curl -fsSL --retry 3 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz -o "$bin/age.tar.gz"
+          echo "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  $bin/age.tar.gz" | sha256sum -c -
+          tar -xzf "$bin/age.tar.gz" -C "$bin" --strip-components=1 age/age
+        fi

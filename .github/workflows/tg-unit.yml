@@ -1,0 +1,152 @@
+name: Terragrunt unit
+
+on:
+  workflow_call:
+    inputs:
+      unit:
+        required: true
+        type: string
+      pr:
+        type: number
+        default: 0
+      head:
+        type: string
+      apply:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  plan:
+    name: Plan ${{ inputs.unit }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ format('tg-{0}/{1}', inputs.pr && 'preview' || 'plan', inputs.unit) }}
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+      destructive: ${{ steps.plan.outputs.destructive }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      attempt: ${{ steps.check.outputs.attempt }}
+    steps:
+      - name: Verify revision and purpose
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+          APPLY: ${{ inputs.apply }}
+          UNIT: ${{ inputs.unit }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$UNIT" =~ ^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)*$ ]]
+          if [[ "$PR" != 0 ]]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$APPLY" == false ]]
+            [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/environments/tg-preview%2F${UNIT//\//%2F}" |
+              jq -e 'any(.protection_rules[]; .type == "required_reviewers")' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+              jq -e --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+                .state == "open" and .head.sha == $sha and .head.repo.full_name == $repo
+                and .base.ref == "main" and .user.type == "User"' >/dev/null
+          else
+            [[ -z "$HEAD_SHA" && "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ ]]
+            if [[ "$APPLY" == true && "$GITHUB_REPOSITORY" == */infra-admin ]]; then
+              [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            fi
+            [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) == "$GITHUB_SHA" ]]
+          fi
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "suffix=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${UNIT//\//+}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.head || github.sha }}
+          persist-credentials: false
+
+      - id: plan
+        uses: $/.github/actions/tg-unit
+        with:
+          unit: ${{ inputs.unit }}
+          command: plan
+          require-apply: ${{ inputs.apply }}
+          role: ${{ secrets.TG_AWS_ROLE_ARN }}
+          region: ${{ vars.TG_AWS_REGION || 'us-east-2' }}
+          variables: ${{ secrets.TG_INPUTS || '{}' }}
+          recipient: ${{ vars.TG_PLAN_RECIPIENT }}
+          login-server: ${{ vars.HEADSCALE_LOGIN_SERVER }}
+          auth-key: ${{ secrets.HEADSCALE_AUTH_KEY }}
+
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tg-plan-${{ steps.check.outputs.suffix }}
+          path: ${{ runner.temp }}/encrypted/*.age
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - if: inputs.pr != 0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tg-summary-${{ steps.check.outputs.suffix }}
+          path: ${{ runner.temp }}/summary.json
+          if-no-files-found: error
+          retention-days: 3
+
+  apply:
+    name: Apply ${{ inputs.unit }}
+    needs: plan
+    if: inputs.apply && !inputs.pr && needs.plan.outputs.changes != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: ${{ format('tg-{0}/{1}', needs.plan.outputs.destructive == 'true' && 'destructive' || 'apply', inputs.unit) }}
+    steps:
+      - name: Reject stale plans
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGES: ${{ needs.plan.outputs.changes }}
+          ARTIFACT: ${{ needs.plan.outputs.artifact }}
+          ATTEMPT: ${{ needs.plan.outputs.attempt }}
+          DESTRUCTIVE: ${{ needs.plan.outputs.destructive }}
+          UNIT: ${{ inputs.unit }}
+        run: |
+          set -euo pipefail
+          [[ "$CHANGES" == true ]]
+          [[ "$ARTIFACT" =~ ^[0-9]+$ && "$ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
+          [[ "$DESTRUCTIVE" =~ ^(true|false)$ ]]
+          if [[ "$DESTRUCTIVE" == true ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/environments/tg-destructive%2F${UNIT//\//%2F}" |
+              jq -e 'any(.protection_rules[]; .type == "required_reviewers")' >/dev/null
+          fi
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) == "$GITHUB_SHA" ]]
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/encrypted
+          merge-multiple: true
+          digest-mismatch: error
+
+      - uses: $/.github/actions/tg-unit
+        with:
+          unit: ${{ inputs.unit }}
+          command: apply
+          role: ${{ secrets.TG_AWS_ROLE_ARN }}
+          region: ${{ vars.TG_AWS_REGION || 'us-east-2' }}
+          variables: ${{ secrets.TG_INPUTS || '{}' }}
+          identity: ${{ secrets.TG_PLAN_IDENTITY }}
+          login-server: ${{ vars.HEADSCALE_LOGIN_SERVER }}
+          auth-key: ${{ secrets.HEADSCALE_AUTH_KEY }}

@@ -1,0 +1,126 @@
+name: Preview a reviewed Terragrunt revision
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Same-repository pull request number
+        type: number
+        required: true
+      head:
+        description: Full reviewed commit SHA
+        type: string
+        required: true
+
+concurrency:
+  group: tg-preview-${{ inputs.pr }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  revision:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      base: ${{ steps.verify.outputs.base }}
+    steps:
+      - id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -er --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              select(.state == "open" and .head.sha == $sha and .head.repo.full_name == $repo
+                and .base.ref == "main" and .user.type == "User") | "base=" + .base.sha' >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: revision
+    uses: ./.github/workflows/tg-pr.yml
+    with:
+      base: ${{ needs.revision.outputs.base }}
+      head: ${{ inputs.head }}
+
+  preview:
+    needs: checks
+    if: needs.checks.outputs.units != '[]'
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        unit: ${{ fromJSON(needs.checks.outputs.units) }}
+    uses: ./.github/workflows/tg-unit.yml
+    with:
+      pr: ${{ inputs.pr }}
+      head: ${{ inputs.head }}
+      unit: ${{ matrix.unit }}
+
+  report:
+    needs: [checks, preview]
+    if: "!cancelled() && needs.checks.result == 'success'"
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - if: needs.checks.outputs.units != '[]'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: tg-summary-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: summaries
+          digest-mismatch: error
+
+      - name: Update plan comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          UNITS: ${{ needs.checks.outputs.units }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+        with:
+          script: |
+            const fs = require('node:fs')
+            const repo = context.repo
+            const number = Number(process.env.PR)
+            const head = process.env.HEAD_SHA
+            const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: number })
+            if (pr.head.sha !== head || pr.state !== 'open') return core.setFailed('Preview is outdated')
+
+            const units = JSON.parse(process.env.UNITS)
+            const marker = '<!-- tg-preview -->'
+            const lines = [marker, '### OpenTofu preview for ' + head, '',
+              '| Unit | Create | Update | Replace | Destroy | Status |', '|---|---:|---:|---:|---:|---|']
+            for (const unit of units) {
+              if (!/^[a-z0-9][a-z0-9._/-]*$/.test(unit)) throw Error('Invalid unit')
+              const name = ['tg-summary', context.runId, process.env.GITHUB_RUN_ATTEMPT, unit.replaceAll('/', '+')].join('-')
+              const file = 'summaries/' + name + '/summary.json'
+              if (!fs.existsSync(file)) {
+                lines.push('| `' + unit + '` | | | | | Failed |')
+                core.setFailed('Missing plan summary')
+                continue
+              }
+              const s = JSON.parse(fs.readFileSync(file))
+              const counts = [s.create, s.update, s.replace, s.destroy]
+              if (s.unit !== unit || typeof s.changes !== 'boolean' ||
+                  !counts.every(n => Number.isSafeInteger(n) && n >= 0)) throw Error('Invalid summary')
+              lines.push('| `' + unit + '` | ' + counts.join(' | ') + ' | ' + (s.changes ? 'Changes' : 'Unchanged') + ' |')
+            }
+            const run = context.serverUrl + '/' + repo.owner + '/' + repo.repo + '/actions/runs/' + context.runId
+            lines.push('', units.length + ' units selected. Previews use currently deployed outputs.',
+              '', '[Workflow run and encrypted plans](' + run + ')')
+            const body = lines.join('\n')
+            await core.summary.addRaw(body).write()
+            const issue = { ...repo, issue_number: number }
+            const comments = await github.paginate(github.rest.issues.listComments, issue)
+            const previous = comments.find(c => c.user.login === 'github-actions[bot]' && c.body.startsWith(marker))
+            if (previous) await github.rest.issues.updateComment({ ...repo, comment_id: previous.id, body })
+            else await github.rest.issues.createComment({ ...issue, body })
