@@ -3,14 +3,10 @@ name: Terragrunt plan and apply
 on:
   workflow_call:
     inputs:
-      apply:
-        description: Plan and immediately apply each changed unit on protected main
-        type: boolean
-        default: false
-      allow-destructive:
-        description: Require reviewed manual dispatch for one unit with deletions or replacements
-        type: boolean
-        default: false
+      mode:
+        description: preview for a reviewed PR, plan, apply or a reviewed destructive run
+        type: string
+        default: plan
       scope:
         description: affected, all or an exact unit path
         type: string
@@ -19,15 +15,15 @@ on:
         description: Full base SHA for a manual affected run
         type: string
       pr:
-        description: Same-repository PR number for a reviewed preview
+        description: Same-repository PR number for preview mode
         type: number
         default: 0
       head:
-        description: Full reviewed PR head SHA
+        description: Full reviewed PR head SHA for preview mode
         type: string
 
 concurrency:
-  group: tg-${{ inputs.pr || 'main' }}
+  group: tg-${{ inputs.mode == 'preview' && inputs.pr || 'main' }}
   queue: max
 
 permissions: {}
@@ -36,7 +32,13 @@ jobs:
   run:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    environment: ${{ inputs.pr && 'tg-preview' || inputs.allow-destructive && 'tg-destructive' || inputs.apply && 'tg-apply' || 'tg-plan' }}
+    environment: >-
+      ${{ fromJSON('{
+        "preview": "tg-preview",
+        "plan": "tg-plan",
+        "apply": "tg-apply",
+        "destructive": "tg-destructive"
+      }')[inputs.mode] || 'tg-plan' }}
     permissions:
       contents: read
       pull-requests: read
@@ -44,68 +46,48 @@ jobs:
     outputs:
       summary: ${{ steps.queue.outputs.summary }}
     steps:
+      - &workflow-scripts
+        name: Check out trusted workflow scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Verify revision and deployment policy
         id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         env:
-          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          SCOPE: ${{ inputs.scope }}
+          BASE: ${{ inputs.base || github.event.before }}
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ inputs.head }}
-          APPLY: ${{ inputs.apply }}
-          DESTRUCTIVE: ${{ inputs.allow-destructive }}
-          BASE: ${{ inputs.base || github.event.before }}
-          SCOPE: ${{ inputs.scope }}
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
-          [[ "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ ]]
-          require_review() {
-            gh api "repos/$GITHUB_REPOSITORY/environments/$1" |
-              jq -e 'any(.protection_rules[]; .type == "required_reviewers")' >/dev/null
-          }
-
-          if [[ "$PR" != 0 ]]; then
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$APPLY" == false && "$DESTRUCTIVE" == false ]]
-            [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ && "$SCOPE" == affected ]]
-            require_review tg-preview
-            BASE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
-              jq -er --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
-                select(.state == "open" and .head.sha == $sha and .head.repo.full_name == $repo
-                  and .base.ref == "main" and .user.type == "User") | .base.sha')
-          else
-            [[ -z "$HEAD_SHA" ]]
-            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-              [[ "$SCOPE" == affected && ( "$GITHUB_REPOSITORY" != */infra-admin || "$APPLY" == false ) ]]
-            fi
-            if [[ "$DESTRUCTIVE" == true ]]; then
-              [[ "$APPLY" == true && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-              [[ "$SCOPE" != all && "$SCOPE" != affected ]]
-              require_review tg-destructive
-            fi
-            if [[ "$APPLY" == true && $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) != "$GITHUB_SHA" ]]; then
-              echo "::error::Main advanced. Reconcile all units or rerun against the last deployed base SHA."
-              exit 1
-            fi
-          fi
-          [[ -z "$BASE" || "$BASE" =~ ^[a-f0-9]{40}$ ]]
-          echo "base=$BASE" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.head || github.sha }}
+          script: |
+            const verify = require('./workflow/.github/scripts/verify-deployment.js')
+            await verify({ github, context, core })
+
+      - name: Check out verified infrastructure revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.check.outputs.revision }}
           fetch-depth: 0
           persist-credentials: false
 
-      - id: queue
+      - name: Run selected units
+        id: queue
+        uses: $/.github/actions/tg-run
         env:
           REGION: ${{ vars.TG_AWS_REGION || 'us-east-2' }}
           LOGIN_SERVER: ${{ vars.HEADSCALE_LOGIN_SERVER }}
-        uses: $/.github/actions/tg-run
         with:
-          command: ${{ inputs.apply && 'apply' || 'plan' }}
+          mode: ${{ inputs.mode }}
           scope: ${{ inputs.scope }}
-          allow-destructive: ${{ inputs.allow-destructive }}
-          recipient: ${{ vars.TG_PLAN_RECIPIENT }}
           base: ${{ steps.check.outputs.base }}
+          recipient: ${{ vars.TG_PLAN_RECIPIENT }}
           role: ${{ secrets.TG_AWS_ROLE_ARN }}
           headscale-key: ${{ secrets.HEADSCALE_AUTH_KEY }}
 
@@ -121,27 +103,20 @@ jobs:
 
   comment:
     needs: run
-    if: inputs.pr != 0
+    if: inputs.mode == 'preview'
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       pull-requests: write
     steps:
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+      - *workflow-scripts
+      - name: Update PR plan summary
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         env:
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ inputs.head }}
           SUMMARY: ${{ needs.run.outputs.summary }}
         with:
           script: |
-            const number = Number(process.env.PR)
-            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number })
-            if (pr.head.sha !== process.env.HEAD_SHA || pr.state !== 'open') throw Error('Preview is outdated')
-            const issue = { ...context.repo, issue_number: number }
-            const marker = '<!-- tg-preview -->'
-            const run = context.serverUrl + '/' + process.env.GITHUB_REPOSITORY + '/actions/runs/' + context.runId
-            const body = [marker, '### OpenTofu preview for ' + pr.head.sha, process.env.SUMMARY,
-              'Previews use currently deployed outputs. [Workflow run](' + run + ')'].join('\n\n')
-            const comments = await github.paginate(github.rest.issues.listComments, issue)
-            const previous = comments.find(c => c.user.login === 'github-actions[bot]' && c.body.startsWith(marker))
-            if (previous) await github.rest.issues.updateComment({ ...context.repo, comment_id: previous.id, body })
-            else await github.rest.issues.createComment({ ...issue, body })
+            const publish = require('./workflow/.github/scripts/publish-plan-summary.js')
+            await publish({ github, context })

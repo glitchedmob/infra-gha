@@ -19,5 +19,5 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/tg-run
         with:
-          command: validate
+          mode: validate
           base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
