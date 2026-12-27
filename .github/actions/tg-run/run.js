@@ -50,11 +50,11 @@ function verifyRecoveryRecipient() {
 }
 
 function isIgnoredFile(file) {
-  return /(^|\/)(ansible|k8s|kubernetes)\/|^\.github\/|\.md$|\.git(keep|ignore)$/.test(file);
+  return file === ".envrc.example" || /(^|\/)(ansible|k8s|kubernetes)\/|^\.github\/|\.md$|\.git(keep|ignore)$/.test(file);
 }
 
 function isGlobalChange(file) {
-  return [".tofu-version", ".terragrunt-version", "root.hcl", ".envrc"].includes(file);
+  return [".tofu-version", ".terragrunt-version", "root.hcl"].includes(file);
 }
 
 function isRemovedUnit(file) {

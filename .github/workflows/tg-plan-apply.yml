@@ -25,19 +25,20 @@ on:
     secrets:
       TG_AWS_ROLE_ARN: { required: true }
       HEADSCALE_AUTH_KEY: { required: false }
-      TG_GITHUB_TOKEN: { required: false }
+      TF_VAR_GITHUB_TOKEN: { required: false }
       TF_VAR_GITHUB_APP_PEM: { required: false }
-      CLOUDFLARE_API_TOKEN: { required: false }
-      VAULT_TOKEN: { required: false }
+      TF_VAR_CLOUDFLARE_LZ_API_TOKEN: { required: false }
+      TF_VAR_CLOUDFLARE_SGFDEVS_API_TOKEN: { required: false }
+      TF_VAR_OPENBAO_TOKEN: { required: false }
       TF_VAR_ZITADEL_JWT_PROFILE_JSON: { required: false }
       TF_VAR_PROXMOX_API_TOKEN: { required: false }
-      B2_APPLICATION_KEY_ID: { required: false }
-      B2_APPLICATION_KEY: { required: false }
+      TF_VAR_B2_APPLICATION_KEY_ID: { required: false }
+      TF_VAR_B2_APPLICATION_KEY: { required: false }
       TF_VAR_CLOUDFLARE_OPENSGF_API_TOKEN: { required: false }
-      HEADSCALE_API_KEY: { required: false }
-      UPTIMEKUMA_USERNAME: { required: false }
-      UPTIMEKUMA_PASSWORD: { required: false }
-      VULTR_API_KEY: { required: false }
+      TF_VAR_HEADSCALE_API_KEY: { required: false }
+      TF_VAR_UPTIMEKUMA_USERNAME: { required: false }
+      TF_VAR_UPTIMEKUMA_PASSWORD: { required: false }
+      TF_VAR_VULTR_API_TOKEN: { required: false }
       TF_VAR_PUBLIC_EDGE_B2_APPLICATION_KEY_ID: { required: false }
       TF_VAR_PUBLIC_EDGE_B2_APPLICATION_KEY: { required: false }
       TF_VAR_ROUTER_USERNAME: { required: false }
@@ -158,20 +159,21 @@ jobs:
         id: queue
         uses: $/.github/actions/tg-run
         env:
-          GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
-          GITHUB_TOKEN: ${{ secrets.TG_GITHUB_TOKEN }}
+          TF_VAR_google_access_token: ${{ steps.google.outputs.access_token }}
+          TF_VAR_github_token: ${{ secrets.TF_VAR_GITHUB_TOKEN }}
           TF_VAR_github_app_pem: ${{ secrets.TF_VAR_GITHUB_APP_PEM }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          TF_VAR_cloudflare_lz_api_token: ${{ secrets.TF_VAR_CLOUDFLARE_LZ_API_TOKEN }}
+          TF_VAR_cloudflare_sgfdevs_api_token: ${{ secrets.TF_VAR_CLOUDFLARE_SGFDEVS_API_TOKEN }}
+          TF_VAR_openbao_token: ${{ secrets.TF_VAR_OPENBAO_TOKEN }}
           TF_VAR_zitadel_jwt_profile_json: ${{ secrets.TF_VAR_ZITADEL_JWT_PROFILE_JSON }}
           TF_VAR_proxmox_api_token: ${{ secrets.TF_VAR_PROXMOX_API_TOKEN }}
-          B2_APPLICATION_KEY_ID: ${{ secrets.B2_APPLICATION_KEY_ID }}
-          B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          TF_VAR_b2_application_key_id: ${{ secrets.TF_VAR_B2_APPLICATION_KEY_ID }}
+          TF_VAR_b2_application_key: ${{ secrets.TF_VAR_B2_APPLICATION_KEY }}
           TF_VAR_cloudflare_opensgf_api_token: ${{ secrets.TF_VAR_CLOUDFLARE_OPENSGF_API_TOKEN }}
-          HEADSCALE_API_KEY: ${{ secrets.HEADSCALE_API_KEY }}
-          UPTIMEKUMA_USERNAME: ${{ secrets.UPTIMEKUMA_USERNAME }}
-          UPTIMEKUMA_PASSWORD: ${{ secrets.UPTIMEKUMA_PASSWORD }}
-          VULTR_API_KEY: ${{ secrets.VULTR_API_KEY }}
+          TF_VAR_headscale_api_key: ${{ secrets.TF_VAR_HEADSCALE_API_KEY }}
+          TF_VAR_uptimekuma_username: ${{ secrets.TF_VAR_UPTIMEKUMA_USERNAME }}
+          TF_VAR_uptimekuma_password: ${{ secrets.TF_VAR_UPTIMEKUMA_PASSWORD }}
+          TF_VAR_vultr_api_token: ${{ secrets.TF_VAR_VULTR_API_TOKEN }}
           TF_VAR_public_edge_b2_application_key_id: ${{ secrets.TF_VAR_PUBLIC_EDGE_B2_APPLICATION_KEY_ID }}
           TF_VAR_public_edge_b2_application_key: ${{ secrets.TF_VAR_PUBLIC_EDGE_B2_APPLICATION_KEY }}
           TF_VAR_router_username: ${{ secrets.TF_VAR_ROUTER_USERNAME }}
