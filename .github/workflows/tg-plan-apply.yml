@@ -1,0 +1,184 @@
+name: Terragrunt plan and apply
+
+on:
+  workflow_call:
+    inputs:
+      apply:
+        description: Apply the saved plans on protected main
+        type: boolean
+        default: false
+      scope:
+        description: affected, all or an exact unit path
+        type: string
+        default: affected
+      base:
+        description: Full base SHA for a manual affected run
+        type: string
+      pr:
+        description: Same-repository PR number for a reviewed preview
+        type: number
+        default: 0
+      head:
+        description: Full reviewed PR head SHA
+        type: string
+
+concurrency:
+  group: tg-${{ inputs.pr || 'main' }}
+  queue: max
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: ${{ inputs.pr && 'tg-preview' || 'tg-plan' }}
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      deployment: ${{ steps.plan.outputs.deployment }}
+      summary: ${{ steps.plan.outputs.summary }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      attempt: ${{ steps.check.outputs.attempt }}
+    steps:
+      - name: Verify revision
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+          APPLY: ${{ inputs.apply }}
+          BASE: ${{ inputs.base || github.event.before }}
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ ]]
+          if [[ "$PR" != 0 ]]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$APPLY" == false && "$SCOPE" == affected ]]
+            [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/environments/tg-preview" |
+              jq -e 'any(.protection_rules[]; .type == "required_reviewers")' >/dev/null
+            BASE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+              jq -er --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+                select(.state == "open" and .head.sha == $sha and .head.repo.full_name == $repo
+                  and .base.ref == "main" and .user.type == "User") | .base.sha')
+          else
+            [[ -z "$HEAD_SHA" ]]
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              [[ "$SCOPE" == affected && ( "$GITHUB_REPOSITORY" != */infra-admin || "$APPLY" == false ) ]]
+            fi
+          fi
+          [[ -z "$BASE" || "$BASE" =~ ^[a-f0-9]{40}$ ]]
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.head || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: plan
+        env:
+          REGION: ${{ vars.TG_AWS_REGION || 'us-east-2' }}
+          LOGIN_SERVER: ${{ vars.HEADSCALE_LOGIN_SERVER }}
+        uses: $/.github/actions/tg-run
+        with:
+          command: plan
+          scope: ${{ inputs.scope }}
+          recipient: ${{ vars.TG_PLAN_RECIPIENT }}
+          base: ${{ steps.check.outputs.base }}
+          role: ${{ secrets.TG_AWS_ROLE_ARN }}
+          headscale-key: ${{ secrets.HEADSCALE_AUTH_KEY }}
+
+      - id: upload
+        if: steps.plan.outputs.archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tg-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plans.tar.age
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Block stale downstream plans
+        if: inputs.apply && steps.plan.outputs.deployment == 'replan'
+        run: |
+          echo "::error::Apply the output producer separately, then replan the selected units."
+          exit 1
+
+  comment:
+    needs: plan
+    if: inputs.pr != 0
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head }}
+          SUMMARY: ${{ needs.plan.outputs.summary }}
+        with:
+          script: |
+            const number = Number(process.env.PR)
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number })
+            if (pr.head.sha !== process.env.HEAD_SHA || pr.state !== 'open') throw Error('Preview is outdated')
+            const issue = { ...context.repo, issue_number: number }
+            const marker = '<!-- tg-preview -->'
+            const run = context.serverUrl + '/' + process.env.GITHUB_REPOSITORY + '/actions/runs/' + context.runId
+            const body = [marker, '### OpenTofu preview for ' + pr.head.sha, process.env.SUMMARY,
+              'Previews use currently deployed outputs. [Workflow run](' + run + ')'].join('\n\n')
+            const comments = await github.paginate(github.rest.issues.listComments, issue)
+            const previous = comments.find(c => c.user.login === 'github-actions[bot]' && c.body.startsWith(marker))
+            if (previous) await github.rest.issues.updateComment({ ...context.repo, comment_id: previous.id, body })
+            else await github.rest.issues.createComment({ ...issue, body })
+
+  apply:
+    needs: plan
+    if: inputs.apply && !inputs.pr && (needs.plan.outputs.deployment == 'tg-apply' || needs.plan.outputs.deployment == 'tg-destructive')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: ${{ needs.plan.outputs.deployment }}
+    steps:
+      - name: Verify approval and plan freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYMENT: ${{ needs.plan.outputs.deployment }}
+          ARTIFACT: ${{ needs.plan.outputs.artifact }}
+          ATTEMPT: ${{ needs.plan.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT" =~ ^[0-9]+$ && "$ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
+          if [[ "$DEPLOYMENT" == tg-destructive ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/environments/tg-destructive" |
+              jq -e 'any(.protection_rules[]; .type == "required_reviewers")' >/dev/null
+          fi
+          if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) != "$GITHUB_SHA" ]]; then
+            echo "::error::Main advanced. Reconcile all units or rerun against the last deployed base SHA."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.plan.outputs.artifact }}
+          path: ${{ runner.temp }}
+          merge-multiple: true
+          digest-mismatch: error
+      - uses: $/.github/actions/tg-run
+        env:
+          REGION: ${{ vars.TG_AWS_REGION || 'us-east-2' }}
+          LOGIN_SERVER: ${{ vars.HEADSCALE_LOGIN_SERVER }}
+        with:
+          command: apply
+          role: ${{ secrets.TG_AWS_ROLE_ARN }}
+          headscale-key: ${{ secrets.HEADSCALE_AUTH_KEY }}
+          identity: ${{ secrets.TG_PLAN_IDENTITY }}
